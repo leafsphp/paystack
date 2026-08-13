@@ -31,10 +31,10 @@
     "prefer-stable": true,
     "require": {
         "guzzlehttp/guzzle": "^7.0",
-        "leafs/billing": "dev-main"
+        "leafs/billing": "^5.0"
     },
     "require-dev": {
-        "leafs/alchemy": "^2.2"
+        "leafs/alchemy": "^5.0"
     },
     "scripts": {
         "alchemy": "./vendor/bin/alchemy setup",
