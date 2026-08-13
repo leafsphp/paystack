@@ -71,15 +71,63 @@ class Subscriptions
     }
 
     /**
-     * Cancel a paystack subscription
+     * Disable a paystack subscription. Paystack stops future renewals;
+     * the customer keeps access until the current period ends.
+     *
+     * @param string $code The subscription code
+     * @param string $emailToken The subscription's email_token
      */
-    public function cancel($id): bool
+    public function cancel($code, ?string $emailToken = null): bool
     {
-        $response = $this->client->post("/subscription/$id/disable");
+        $emailToken ??= $this->get($code)->email_token;
+
+        $response = $this->client->post('/subscription/disable', [
+            'body' => json_encode([
+                'code' => $code,
+                'token' => $emailToken,
+            ]),
+        ]);
 
         $subscription = json_decode($response->getBody(), true);
 
         return $subscription['status'];
+    }
+
+    /**
+     * Re-enable a disabled paystack subscription
+     *
+     * @param string $code The subscription code
+     * @param string $emailToken The subscription's email_token
+     */
+    public function enable($code, ?string $emailToken = null): bool
+    {
+        $emailToken ??= $this->get($code)->email_token;
+
+        $response = $this->client->post('/subscription/enable', [
+            'body' => json_encode([
+                'code' => $code,
+                'token' => $emailToken,
+            ]),
+        ]);
+
+        $subscription = json_decode($response->getBody(), true);
+
+        return $subscription['status'];
+    }
+
+    /**
+     * Get a link to paystack's hosted subscription management page
+     * for a subscription (update card, cancel, ...)
+     *
+     * @param string $code The subscription code
+     */
+    public function manageLink($code): ?string
+    {
+        $response = $this->client->get("/subscription/$code/manage/link");
+
+        $data = json_decode($response->getBody(), true);
+
+        return $data['data']['link'] ?? null;
     }
 
     public function toArray()

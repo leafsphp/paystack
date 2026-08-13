@@ -237,62 +237,42 @@ class Paystack implements BillingProvider
      */
     public function subscribe(array $data): Session
     {
-        $trialEnd = null;
         $user = auth()->user();
 
         $tier = ($data['id'] ?? null) ? $this->tiers[$data['id']] : array_values(array_filter($this->tiers, function ($tier) use ($data) {
             return $tier['name'] === $data['name'];
         }))[0];
 
-        if ($tier['trialDays'] ?? null) {
-            // Checkout Sessions are active for 24 hours after their creation and within that time frame the customer
-            // can complete the payment at any time. Stripe requires the trial end at least 48 hours in the future
-            // so that there is still at least a one day trial if your customer pays at the end of the 24 hours.
-            // We also add 10 seconds of extra time to account for any delay with an API request onto Stripe.
-            $minimumTrialPeriod = tick()
-                ->add(48, 'hours')
-                ->add(10, 'seconds');
+        // Paystack has no card-less trials: passing a future start_date on
+        // the subscription requires an existing authorization, so trials are
+        // tracked locally and the first charge happens at checkout.
+        $trialEnd = ($tier['trialDays'] ?? null)
+            ? tick()->add($tier['trialDays'], 'days')->toTimestamp()
+            : null;
 
-            $trialEnd = (tick()->add($tier['trialDays'], 'days')->isBefore($minimumTrialPeriod)
-            ? $minimumTrialPeriod->toTimestamp()
-            : tick()->add($tier['trialDays'] + 1, 'days'))->toTimestamp();
-        }
-
-        $stripeData = [
+        $paystackData = [
             'customer' => $user->email,
-            'items' => [
-                [
-                    'price' => $tier['id'],
-                    'quantity' => 1,
-                ]
-            ],
-            'metadata' => [
+            'amount' => $tier['amount'] ?? 0,
+            'metadata' => array_merge([
                 'tier' => $tier['name'],
                 'tier_id' => $tier['id'],
                 'user' => $user->id,
-            ],
-            'urls' => [
-                'success' => $data['urls']['success'] ?? (request()->getUrl() . $this->config['urls']['success'] . '?session_id={CHECKOUT_SESSION_ID}'),
-                'cancel' => $data['urls']['cancel'] ?? (request()->getUrl() . $this->config['urls']['cancel'] . '?session_id={CHECKOUT_SESSION_ID}'),
-            ],
-            '_stripe' => [
-                'mode' => 'subscription',
-                'subscription_data' => [
-                    'trial_end' => $trialEnd,
-                ],
+            ], $data['metadata'] ?? []),
+            'url' => $data['urls']['success'] ?? null,
+            // initializing a transaction with a plan makes paystack create
+            // the subscription automatically once the charge succeeds
+            '_paystack' => [
+                'plan' => $tier['id'],
             ],
         ];
 
-        if ($data['metadata'] ?? null) {
-            $stripeData['metadata'] = array_merge($stripeData['metadata'], $data['metadata']);
-        }
+        $session = $this->charge($paystackData);
 
-        if (!$trialEnd) {
-            unset($stripeData['_stripe']['subscription_data']['trial_end']);
-        }
-
-        $session = $this->charge($stripeData);
-        $subscription = auth()->user()->subscriptions()->first();
+        // a returning customer whose old subscription is cancelled gets a
+        // fresh row — only reuse a row for an in-flight or live subscription
+        $subscription = auth()->user()->subscriptions()
+            ->where('status', '!=', Subscription::STATUS_CANCELLED)
+            ->first();
 
         if (!$subscription) {
             $originalTimeStampsConfig = \Leaf\Auth\Config::get('timestamps');
@@ -318,7 +298,7 @@ class Paystack implements BillingProvider
     /**
      * @inheritDoc
      */
-    public function changeSubcription(array $data): bool
+    public function changeSubscription(array $data): bool
     {
         $user = auth()->user();
 
@@ -326,23 +306,69 @@ class Paystack implements BillingProvider
             return $tier['name'] === $data['name'];
         }))[0];
 
-        $oldSubscription = $this->provider->subscriptions()->get($user->subscription()['subscription_id']);
-        $stripeData = [
-            'items' => [
-                [
-                    'id' => $oldSubscription->items->data[0]->id,
-                    'price' => $tier['id'],
-                ]
-            ],
-            'proration_behavior' => 'create_prorations',
-        ];
+        // Paystack can't swap a plan in place: the old subscription is
+        // disabled and a new one is created on the new plan, reusing the
+        // customer's existing card authorization
+        try {
+            $oldSubscription = $this->provider->subscriptions()->get($user->subscription()['subscription_id']);
 
-        if ($data['metadata'] ?? null) {
-            $stripeData['metadata'] = array_merge($stripeData['metadata'], $data['metadata']);
+            $this->provider->subscriptions()->cancel(
+                $oldSubscription->subscription_code,
+                $oldSubscription->email_token
+            );
+
+            $newSubscription = $this->provider->subscriptions()->create([
+                'customer' => $oldSubscription->customer['customer_code'] ?? $user->email,
+                'plan' => $tier['id'],
+            ]);
+        } catch (\Throwable $th) {
+            $this->errors[] = $th->getMessage();
+            return false;
+        }
+
+        db()
+            ->update('subscriptions')
+            ->params([
+                'name' => $tier['name'],
+                'plan_id' => $tier['id'],
+                'subscription_id' => $newSubscription->id,
+            ])
+            ->where('subscription_id', $user->subscription()['subscription_id'])
+            ->execute();
+
+        return true;
+    }
+
+    /**
+     * @deprecated Use changeSubscription instead
+     */
+    public function changeSubcription(array $data): bool
+    {
+        return $this->changeSubscription($data);
+    }
+
+    /**
+     * @inheritDoc
+     *
+     * Note: Paystack always cancels at period end — disabling a subscription
+     * stops future renewals but access runs until the paid-for period ends.
+     * $atPeriodEnd = false only affects your local records via webhooks.
+     */
+    public function cancelSubscription(string $id, bool $atPeriodEnd = true): bool
+    {
+        $user = auth()->user();
+
+        if (!$user->subscription()) {
+            return true;
         }
 
         try {
-            $this->provider->subscriptions()->update($oldSubscription->id, $stripeData);
+            $subscription = $this->provider->subscriptions()->get($id);
+
+            $this->provider->subscriptions()->cancel(
+                $subscription->subscription_code,
+                $subscription->email_token
+            );
         } catch (\Throwable $th) {
             $this->errors[] = $th->getMessage();
             return false;
@@ -354,22 +380,42 @@ class Paystack implements BillingProvider
     /**
      * @inheritDoc
      */
-    public function cancelSubscription(string $id): bool
+    public function resumeSubscription(string $id): bool
     {
-        $user = auth()->user();
-
-        if (!$user->subscription()) {
-            return true;
-        }
-
         try {
-            $this->provider->subscriptions()->cancel($id);
+            $subscription = $this->provider->subscriptions()->get($id);
+
+            $this->provider->subscriptions()->enable(
+                $subscription->subscription_code,
+                $subscription->email_token
+            );
         } catch (\Throwable $th) {
             $this->errors[] = $th->getMessage();
             return false;
         }
 
         return true;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function portal(?string $returnUrl = null): ?string
+    {
+        $subscription = auth()->user()->subscription();
+
+        if (!$subscription || !($subscription['subscription_id'] ?? null)) {
+            return null;
+        }
+
+        try {
+            $providerSubscription = $this->provider->subscriptions()->get($subscription['subscription_id']);
+
+            return $this->provider->subscriptions()->manageLink($providerSubscription->subscription_code);
+        } catch (\Throwable $th) {
+            $this->errors[] = $th->getMessage();
+            return null;
+        }
     }
 
     /**
@@ -399,8 +445,10 @@ class Paystack implements BillingProvider
 
         return new Event([
             'type' => $event['event'],
-            'data' => $event['data'],
-            'id' => $event['id'] ?? null,
+            // normalized to stripe's data.object shape so Event helpers
+            // (subscription, user, tier, ...) work across providers
+            'data' => ['object' => $event['data']],
+            'id' => $event['id'] ?? ($event['data']['id'] ?? null),
             'created' => $event['data']['created_at'] ?? null,
             'customer' => $event['data']['customer'] ?? null,
         ]);
