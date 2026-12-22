@@ -22,11 +22,15 @@ class Provider
     {
         $this->config = $config;
 
+        // the billing config names this key `secrets.secretKey`. Older
+        // configs used `secrets.apiKey`, which still works.
+        $secretKey = $config['secrets.secretKey'] ?? $config['secrets.apiKey'] ?? '';
+
         $this->client = new Client(
             [
                 'base_uri' => $this->config['provider.url'] ?? 'https://api.paystack.co',
                 'headers' => [
-                    'Authorization' => "Bearer {$config['secrets.apiKey']}",
+                    'Authorization' => "Bearer {$secretKey}",
                     'Content-Type' => 'application/json',
                     'Accept' => 'application/json'
                 ]
