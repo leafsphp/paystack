@@ -61,7 +61,9 @@ class Transactions
      */
     public function getByReference($reference): Transaction
     {
-        $response = $this->client->get("/transaction/verify/$reference");
+        // the reference comes from the callback's query string, so it is
+        // encoded to keep it inside this one path
+        $response = $this->client->get('/transaction/verify/' . rawurlencode((string) $reference));
 
         $transaction = json_decode($response->getBody(), true);
 

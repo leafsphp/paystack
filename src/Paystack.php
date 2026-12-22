@@ -97,7 +97,7 @@ class Paystack implements BillingProvider
                 if ($tier['price.daily'] ?? null) {
                     $payStackPlan = $this->provider->plans()->create(array_merge($plan, [
                         'name' => $plan['name'] . ' (Daily)',
-                        'amount' => $tier['price.daily'] * 100,
+                        'amount' => static::minorUnits($tier['price.daily']),
                         'interval' => 'daily',
                     ]));
 
@@ -110,7 +110,7 @@ class Paystack implements BillingProvider
                 if ($tier['price.weekly'] ?? null) {
                     $payStackPlan = $this->provider->plans()->create(array_merge($plan, [
                         'name' => $plan['name'] . ' (Weekly)',
-                        'amount' => $tier['price.weekly'] * 100,
+                        'amount' => static::minorUnits($tier['price.weekly']),
                         'interval' => 'weekly',
                     ]));
 
@@ -123,7 +123,7 @@ class Paystack implements BillingProvider
                 if ($tier['price.monthly'] ?? null) {
                     $payStackPlan = $this->provider->plans()->create(array_merge($plan, [
                         'name' => $plan['name'] . ' (Monthly)',
-                        'amount' => $tier['price.monthly'] * 100,
+                        'amount' => static::minorUnits($tier['price.monthly']),
                         'interval' => 'monthly',
                     ]));
 
@@ -136,7 +136,7 @@ class Paystack implements BillingProvider
                 if ($tier['price.yearly'] ?? null) {
                     $payStackPlan = $this->provider->plans()->create(array_merge($plan, [
                         'name' => $plan['name'] . ' (Yearly)',
-                        'amount' => $tier['price.yearly'] * 100,
+                        'amount' => static::minorUnits($tier['price.yearly']),
                         'interval' => 'annually',
                     ]));
 
@@ -437,17 +437,29 @@ class Paystack implements BillingProvider
      */
     public function webhook(): Event
     {
-        if ($_SERVER['HTTP_X_PAYSTACK_SIGNATURE'] !== hash_hmac('sha512', @file_get_contents('php://input'), $this->config['connection']['secrets.webhook'] ?? null)) {
+        $payload = (string) @file_get_contents('php://input');
+
+        $headers = [
+            'paystack-signature' => $_SERVER['HTTP_PAYSTACK_SIGNATURE'] ?? null,
+            'x-paystack-signature' => $_SERVER['HTTP_X_PAYSTACK_SIGNATURE'] ?? null,
+        ];
+
+        if (!static::verifyWebhook($payload, $headers, $this->config['connection'] ?? [])) {
             return response()->exit('Invalid signature', 400);
         }
 
-        $event = request()->body();
+        // read the event from the bytes that were just verified
+        $event = json_decode($payload, true);
+
+        if (!is_array($event) || !isset($event['event'])) {
+            return response()->exit('Invalid payload', 400);
+        }
 
         return new Event([
             'type' => $event['event'],
             // normalized to stripe's data.object shape so Event helpers
             // (subscription, user, tier, ...) work across providers
-            'data' => ['object' => $event['data']],
+            'data' => ['object' => $event['data'] ?? []],
             'id' => $event['id'] ?? ($event['data']['id'] ?? null),
             'created' => $event['data']['created_at'] ?? null,
             'customer' => $event['data']['customer'] ?? null,
@@ -512,6 +524,124 @@ class Paystack implements BillingProvider
     public function provider(): Provider
     {
         return $this->provider;
+    }
+
+    /**
+     * How far a signed timestamp may be from the server's clock, in seconds
+     */
+    public const WEBHOOK_TOLERANCE = 300;
+
+    /**
+     * Check that a webhook was sent by Paystack.
+     *
+     * Paystack signs events in two ways. The current `Paystack-Signature`
+     * header carries a timestamp and is signed with the webhook signing
+     * secret (whsec_...). The older `x-paystack-signature` header is an HMAC
+     * of the body made with the secret key. An event with no usable header,
+     * or a connection with no secret set, is never accepted.
+     *
+     * @param string $payload The raw request body, before any parsing
+     * @param array $headers The `paystack-signature` and `x-paystack-signature` header values
+     * @param array $connection The paystack connection from the billing config
+     * @param int|null $now The current time, for tests
+     */
+    public static function verifyWebhook(string $payload, array $headers, array $connection, ?int $now = null): bool
+    {
+        $webhookSecret = $connection['secrets.webhook'] ?? null;
+        $signingSecret = (is_string($webhookSecret) && strpos($webhookSecret, 'whsec_') === 0) ? $webhookSecret : null;
+
+        $signedHeader = $headers['paystack-signature'] ?? null;
+
+        if ($signingSecret && is_string($signedHeader) && $signedHeader !== '') {
+            return static::verifySignedHeader($payload, $signedHeader, $signingSecret, $now ?? time());
+        }
+
+        $signature = $headers['x-paystack-signature'] ?? null;
+
+        if (!is_string($signature) || !preg_match('/^[0-9a-f]{128}$/', $signature)) {
+            return false;
+        }
+
+        // the older header is signed with the secret key. Earlier versions
+        // of this package read that key from `secrets.webhook`, so it is
+        // still tried when it holds something other than a signing secret.
+        $keys = [
+            $connection['secrets.secretKey'] ?? null,
+            $connection['secrets.apiKey'] ?? null,
+            $signingSecret ? null : $webhookSecret,
+        ];
+
+        foreach ($keys as $key) {
+            if (!is_string($key) || $key === '') {
+                continue;
+            }
+
+            if (hash_equals(hash_hmac('sha512', $payload, $key), $signature)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Check a `Paystack-Signature` header: `t=<time>,v1=<key id>:<signature>`
+     */
+    protected static function verifySignedHeader(string $payload, string $header, string $secret, int $now): bool
+    {
+        $timestamp = null;
+        $signatures = [];
+
+        foreach (explode(',', $header) as $part) {
+            $pair = explode('=', trim($part), 2);
+
+            if (count($pair) !== 2) {
+                continue;
+            }
+
+            if ($pair[0] === 't') {
+                if ($timestamp !== null || !preg_match('/^[0-9]{1,12}$/', $pair[1])) {
+                    return false;
+                }
+
+                $timestamp = (int) $pair[1];
+            }
+
+            if ($pair[0] === 'v1') {
+                $entry = explode(':', $pair[1], 2);
+
+                if (count($entry) === 2) {
+                    $signatures[] = $entry[1];
+                }
+            }
+        }
+
+        if ($timestamp === null || !$signatures) {
+            return false;
+        }
+
+        if (abs($now - $timestamp) > static::WEBHOOK_TOLERANCE) {
+            return false;
+        }
+
+        $expected = hash_hmac('sha512', $timestamp . '.' . $payload, $secret);
+
+        foreach ($signatures as $signature) {
+            if (preg_match('/^[0-9a-f]{128}$/', $signature) && hash_equals($expected, $signature)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Turn a price into the smallest unit of its currency.
+     * 19.99 * 100 is 1998.9999... as a float, so the result is rounded.
+     */
+    protected static function minorUnits($price): int
+    {
+        return (int) round(((float) $price) * 100);
     }
 
     /**
